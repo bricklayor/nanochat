@@ -140,6 +140,41 @@ python -m scripts.base_eval --device-batch-size=1 --split-tokens=16384 --max-per
 
 ### 2.5 SFT 微调
 
+#### 2.5.1 发现的问题：seq_len=512 时 SFT 必然 NaN（影响 runcpu.sh）
+
+首次按 `runcpu.sh` 方式直接运行 SFT（继承预训练的 `max_seq_len=512`）：
+
+```bash
+python -m scripts.chat_sft --num-iterations=200 --eval-every=100 \
+    --eval-tokens=131072 --chatcore-every=-1 --run=dummy
+```
+
+**训练在第 4 步即出现 `loss: nan`**（step1 3.02 → step2 4.44 → step3 5.11 → step4 nan），
+第 100 步验证 bpb 恶化到 3.51（初始 1.89）。
+
+根因分析（已用脚本验证）：`chat_sft.py` 的 best-fit 打包数据加载器把对话装进
+`row_capacity = max_seq_len + 1 = 513` 的行里，**装不下的对话会永远留在 100 条的缓冲区中**。
+实测 SFT 混合数据（SmolTalk+MMLU×3+GSM8K×4）用本词表渲染后 **43% 的对话超过 513 token**
+（均值 617，p90 1256，最大 2048）。模拟显示：到第 4 步缓冲区 100 条全部是放不下的长对话，
+此后每一行都是纯 BOS padding、target 全为 -1（ignore_index）→ 交叉熵在 0 个有效 token 上取均值
+→ **loss = NaN**，与实际日志完全吻合。
+
+- `speedrun.sh`（d24，seq_len=2048）不受影响：row_capacity=2049 ≥ 数据最长对话 2048；
+- **`runs/runcpu.sh` 在当前 master 上会踩中此问题**（其 SFT 阶段同样继承 seq_len=512）。
+
+#### 2.5.2 修复后的 SFT 运行
+
+绕开方式：SFT 时把序列长度提到 2048（对话全部放得下），同时把 device-batch-size 从 32 降到 8
+以维持每步 16384 token 不变。模型的 rotary 缓存按 `sequence_len×10=5120` 预计算、
+注意力窗口仍按预训练的 512 生效，因此 2048 长度在数学上与预训练行为一致：
+
+```bash
+python -m scripts.chat_sft \
+    --max-seq-len=2048 --device-batch-size=8 \
+    --num-iterations=160 --eval-every=80 --eval-tokens=131072 \
+    --chatcore-every=-1 --run=dummy
+```
+
 <!-- SFT_RESULTS -->
 
 ### 2.6 与模型对话
