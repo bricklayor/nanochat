@@ -152,7 +152,7 @@ python -m scripts.chat_sft --num-iterations=200 --eval-every=100 \
 **训练在第 4 步即出现 `loss: nan`**（step1 3.02 → step2 4.44 → step3 5.11 → step4 nan），
 第 100 步验证 bpb 恶化到 3.51（初始 1.89）。
 
-根因分析（已用脚本验证）：`chat_sft.py` 的 best-fit 打包数据加载器把对话装进
+根因分析（已用 `dev/check_sft_packing.py` 验证）：`chat_sft.py` 的 best-fit 打包数据加载器把对话装进
 `row_capacity = max_seq_len + 1 = 513` 的行里，**装不下的对话会永远留在 100 条的缓冲区中**。
 实测 SFT 混合数据（SmolTalk+MMLU×3+GSM8K×4）用本词表渲染后 **43% 的对话超过 513 token**
 （均值 617，p90 1256，最大 2048）。模拟显示：到第 4 步缓冲区 100 条全部是放不下的长对话，
@@ -175,12 +175,47 @@ python -m scripts.chat_sft \
     --chatcore-every=-1 --run=dummy
 ```
 
-<!-- SFT_RESULTS -->
+**结果**（总训练时长 **22.68 分钟**，160 步 × 16384 token ≈ 262 万 token，约 9.1s/步）：
 
-### 2.6 与模型对话
+| step | 验证 bpb（对话数据） |
+|---|---|
+| 0（SFT 前） | 1.6258 |
+| 80 | 1.3859 |
+| 160（最终） | **1.1910** |
 
-<!-- CHAT_RESULTS -->
+损失全程平稳无 NaN，检查点保存至 `~/.cache/nanochat/chatsft_checkpoints/d6`。
+
+### 2.6 与模型对话 + ChatCORE 抽样评测
+
+```bash
+python -m scripts.chat_cli -p "What is the capital of France?"
+python -m scripts.chat_eval -i sft -a ARC-Easy -x 32 -b 8
+```
+
+**对话实录**（温度 0.6）：
+
+> **User:** Hi
+> **Assistant:** Hello, I'm happy to help me understand your thoughts and advice.
+
+> **User:** What is the capital of France?
+> **Assistant:** The capital of France, the city is the capital of France, the capital of France, the Paris, and the Paris. ...（后续大量复读 "Paris"）
+
+模型已学会对话格式（正确使用 `<|assistant_start|>`/`<|assistant_end|>` 特殊 token、能得体回应问候），
+对"法国首都"能强关联到 Paris，但在这个训练量下无法组织连贯长句（复读、跑题），
+与 `runcpu.sh` 注释中"教育演示、不要期望效果好"的定位一致。
+
+**ARC-Easy（32 题抽样）准确率：43.75%**（随机基线 25%）——SFT 后的多选题能力显著高于随机。
 
 ## 3. 结论
 
-<!-- CONCLUSIONS -->
+1. **全流程打通**：在无 GPU 的 4 核 CPU 容器上，nanochat 的完整流水线
+   （测试 → 数据 → 分词器 → 预训练 → 评测 → SFT → 对话 → ChatCORE）全部真实运行成功，
+   总计约 1.5 小时计算时间。代码的 CPU/SDPA 回退路径可用。
+2. **各阶段核心指标**：分词器压缩率优于 GPT-2（+1.4%）；d6/73.5M 参数模型预训练 655 万 token 后
+   val bpb 1.629；SFT 后对话数据 bpb 1.191、ARC-Easy 43.75%（随机 25%）、CORE ≈ 0
+   （训练量仅为 speedrun 的 1/1500，符合缩放定律预期）。
+3. **发现一个真实缺陷**：`chat_sft.py` 的 best-fit 打包在 `max_seq_len=512` 时因长对话
+   （43% 超长）堵塞缓冲区而必然产生全掩码批次 → 第 4 步 loss=NaN。这会影响当前 master 上的
+   `runs/runcpu.sh`；`--max-seq-len=2048` 可绕开（根因分析见 §2.5.1，复现脚本为 `dev/check_sft_packing.py`）。
+4. **性能参考**（4 核 CPU，fp32+SDPA）：预训练 ~2,270 tok/s，SFT（seq 2048）~1,800 tok/s，
+   d6 每步（16384 token）约 7.2-9.1 秒。同样配置在 8×H100 上快约三个数量级。
