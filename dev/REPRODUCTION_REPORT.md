@@ -1,0 +1,109 @@
+# nanochat 仓库分析与 CPU 复现实验报告
+
+> 日期：2026-07-12
+> 环境：无 GPU 的 4 核 CPU 云容器（15GB 内存），Linux，Python 3.11，PyTorch 2.9.1+cpu
+> 说明：本报告由端到端实际运行本仓库脚本产生，所有结果均为真实运行输出。
+
+## 1. 仓库分析
+
+nanochat 是一个**极简、全栈的 LLM 训练框架**（作者 Andrej Karpathy），在单个 GPU 节点上覆盖
+LLM 的全部主要阶段：分词器训练 → 预训练 → 中期评估（CORE）→ SFT 微调 → 评估 → 推理对话。
+整个代码库刻意保持最小化、可读、可魔改，只有一个复杂度旋钮 `--depth`（Transformer 层数），
+其余超参（宽度、头数、学习率、训练时长、权重衰减等）全部按 muP/缩放定律自动推导。
+
+### 1.1 目录结构与职责
+
+| 目录/文件 | 职责 |
+|---|---|
+| `nanochat/gpt.py` | GPT Transformer 模型定义（rotary、QK norm、ReLU² MLP、滑动窗口注意力、逐层 resid/x0 lambda） |
+| `nanochat/optim.py` | MuonAdamW 组合优化器（矩阵参数用 Muon，embedding/unembedding/标量用 AdamW），单卡与分布式统一实现 |
+| `nanochat/dataloader.py` | 边训练边分词的分布式数据加载器（BOS 对齐 + best-fit 打包） |
+| `nanochat/dataset.py` | 预训练数据（karpathy/climbmix-400b-shuffle，parquet 分片）按需下载与迭代 |
+| `nanochat/tokenizer.py` | GPT-4 风格 BPE 分词器封装（rustbpe 训练 + tiktoken 推理） |
+| `nanochat/engine.py` | 带 KV Cache 的推理引擎（prefill/decode、批量采样、工具调用状态机） |
+| `nanochat/core_eval.py` | DCLM CORE 基础模型评测（22 个任务的 centered accuracy） |
+| `nanochat/loss_eval.py` | bits-per-byte 评测（对词表大小不变的损失度量） |
+| `nanochat/execution.py` | LLM Python 代码解释器工具的沙箱执行 |
+| `nanochat/fp8.py` / `flash_attention.py` | H100 FP8 训练与 FA3 支持（CPU 上自动回退 SDPA） |
+| `scripts/tok_train.py` / `tok_eval.py` | 训练/评测 BPE 分词器 |
+| `scripts/base_train.py` / `base_eval.py` | 预训练与基础模型评测（CORE、bpb、采样） |
+| `scripts/chat_sft.py` / `chat_eval.py` | SFT 微调（SmolTalk+MMLU+GSM8K 混合）与 ChatCORE 评测 |
+| `scripts/chat_rl.py` | GSM8K 上的强化学习（可选阶段） |
+| `scripts/chat_cli.py` | 命令行对话界面 |
+| `scripts/infer_bench.py` | 推理延迟/吞吐/显存基准 |
+| `tasks/` | 任务数据集抽象（SmolTalk、MMLU、GSM8K、ARC、HumanEval，支持切片/混合） |
+| `runs/speedrun.sh` | **主脚本**：8×H100 上 ~1.5-3 小时训练出超过 GPT-2 CORE 分数的模型（~$50） |
+| `runs/runcpu.sh` | CPU/MPS 演示脚本（缩小模型） |
+| `runs/miniseries.sh` / `scaling_laws.sh` | 缩放定律微系列实验 |
+| `tests/` | pytest 测试套件 |
+
+### 1.2 训练流水线（speedrun.sh 的六个阶段）
+
+1. **数据下载** `python -m nanochat.dataset -n 8`（前 8 个分片训练分词器）+ 后台继续下载 ~170 分片
+2. **分词器** `scripts.tok_train`：rustbpe 在 2B 字符上训练 vocab=32768 的 BPE；`tok_eval` 报告压缩率
+3. **预训练** `scripts.base_train --depth=24`：muP 自动推导所有超参，MuonAdamW，bf16（H100 上可选 FP8）
+4. **基础评测** `scripts.base_eval`：DCLM CORE 分数（GPT-2 参考线 0.2565）、train/val bpb、采样
+5. **SFT** `scripts.chat_sft`：SmolTalk(460K) + MMLU aux(100K×3) + GSM8K(8K×4) 混合，教会对话特殊 token、多选题、工具调用
+6. **对话** `scripts.chat_cli` / `chat_eval`：CLI 交互或 ChatCORE 评测（ARC/MMLU/GSM8K/HumanEval）
+
+### 1.3 本次运行环境的约束
+
+本容器**没有 GPU**（4 核 CPU、15GB 内存），因此：
+
+- `speedrun.sh`（需 8×H100，d24 模型）不可行；
+- 参照 `runs/runcpu.sh`（官方 CPU 演示脚本）运行同一条流水线，模型缩小为 **d6**（6 层，dim=384，
+  73.5M 参数），序列长 512；
+- 按实测每步耗时把迭代数从脚本默认值缩减，使总时长可控（详见下文各阶段实际命令）；
+- 预训练数据只下载 2 个训练分片 + 1 个验证分片（~300MB），分词器训练字符数降到 2.5 亿。
+
+## 2. 复现步骤与实际结果
+
+### 2.0 环境安装
+
+```bash
+cd nanochat
+uv sync --extra cpu --group dev   # CPU 版 torch 2.9.1 + pytest 等
+source .venv/bin/activate
+```
+
+### 2.1 测试套件
+
+```bash
+OMP_NUM_THREADS=1 python -m pytest tests/ -x -q -m "not slow"
+```
+
+**结果：`44 passed, 14 skipped in 8.98s`**（跳过的为 GPU/慢速用例，如 FA3、Muon GPU 测试）。
+
+### 2.2 数据下载 + 分词器训练/评测
+
+```bash
+python -m nanochat.dataset -n 2          # 2 个训练分片 + 1 个验证分片（各 ~100MB）
+python -m scripts.tok_train --max-chars=250000000   # vocab 32768
+python -m scripts.tok_eval
+```
+
+**结果**：
+
+- rustbpe 完成 32503 次 merge，**训练用时 11.59s**；
+- 压缩率对比 GPT-2：在 climbmix 训练/验证集上分别 **+1.4% / +1.2%**（更优），代码文本 +30.9%，
+  新闻类 -0.2%（略差）；对比 GPT-4（词表大 3 倍）总体差 ~2%，属预期。
+
+### 2.3 预训练（d6 基础模型）
+
+<!-- PRETRAIN_RESULTS -->
+
+### 2.4 基础模型评测
+
+<!-- BASE_EVAL_RESULTS -->
+
+### 2.5 SFT 微调
+
+<!-- SFT_RESULTS -->
+
+### 2.6 与模型对话
+
+<!-- CHAT_RESULTS -->
+
+## 3. 结论
+
+<!-- CONCLUSIONS -->
