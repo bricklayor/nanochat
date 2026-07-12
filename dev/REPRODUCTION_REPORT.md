@@ -90,11 +90,53 @@ python -m scripts.tok_eval
 
 ### 2.3 预训练（d6 基础模型）
 
-<!-- PRETRAIN_RESULTS -->
+配置沿用 `runs/runcpu.sh` 的 d6 架构，仅把迭代数从 5000 降为 400（实测本机每步 ~7.2s，
+5000 步需 ~11 小时；400 步约 48 分钟）：
+
+```bash
+python -m scripts.base_train \
+    --depth=6 --head-dim=64 --window-pattern=L --max-seq-len=512 \
+    --device-batch-size=32 --total-batch-size=16384 \
+    --eval-every=100 --eval-tokens=262144 \
+    --core-metric-every=-1 --sample-every=200 \
+    --num-iterations=400 --run=dummy
+```
+
+模型：6 层 / dim 384 / 6 头 / vocab 32768，**总参数 73,531,646**（其中 transformer 矩阵 10.6M、
+embedding+lm_head 25.2M），每 token 约 1.53e8 FLOPs。训练 400 步 × 16384 token = **655 万 token**。
+
+**结果**（总训练时长 **47.64 分钟**，吞吐 ~2,270 token/s）：
+
+| step | 验证 bpb |
+|---|---|
+| 0（随机初始化） | 3.2025 |
+| 100 | 1.9482 |
+| 200 | 1.7744 |
+| 300 | 1.6725 |
+| 400（最终） | **1.6289** |
+
+训练结束时的贪心采样（温度 0）已能生成通顺英文，但内容语无伦次（训练量仅 6.5M token，符合预期）：
+
+> `The capital of France is a popular choice for the world's most important aspects of the world...`
+> `If yesterday was Friday, then tomorrow will be able to be able to be able to...`
+
+作为参照：`speedrun.sh` 的 d24 模型在 8×H100 上训练 ~100 亿 token 后 val bpb ≈ 0.75。
 
 ### 2.4 基础模型评测
 
-<!-- BASE_EVAL_RESULTS -->
+```bash
+python -m scripts.base_eval --device-batch-size=1 --split-tokens=16384 --max-per-task=16
+```
+
+（与 `runcpu.sh` 相同；CORE 评测集 `eval_bundle.zip` 首次运行时自动从 S3 下载）
+
+**结果**：
+
+- **train bpb: 1.6649，val bpb: 1.5538**
+- **CORE metric: -0.0019**（≈0 即随机水平；GPT-2 参考线为 0.2565）。每任务仅取 16 题，
+  噪声很大，个别任务如 copa/winograd 达到 0.625 accuracy，arc_easy 0.375；
+  对 6.5M token 训练量而言 CORE≈0 完全符合预期
+- 无条件采样与训练时观察一致：语法通顺、语义混乱
 
 ### 2.5 SFT 微调
 
